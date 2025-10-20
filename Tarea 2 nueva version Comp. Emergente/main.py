@@ -1,386 +1,341 @@
-# Tarea 2 (Multilayer Perceptron)
-# Made by Juan Martin C.I: 29577475
-# Universidad Metropolitana de Venezuela
-
-import csv
-import math
-import random
-import pickle
+import numpy as np
 import matplotlib.pyplot as plt
-from mpl_toolkits.mplot3d import Axes3D
+import pickle
+import os
 
-# CSV Reader
-def readCsv(path):
-    data = []
-    with open(path, 'r') as file:
-        reader = csv.reader(file)
+# Utilidades de datos
 
-        try:
-            first_row = next(reader)
-        except StopIteration:
-            return []
+def load_dataset(path):
+    import pandas as pd
+    df = pd.read_csv(path)
+    data = df.values
+    X = data[:, :-1].astype(float)
+    y_raw = data[:, -1]
+    # map classes to 0..C-1
+    classes, y_mapped = np.unique(y_raw, return_inverse=True)
+    y = y_mapped.astype(int)
+    return X, y, classes
 
-        # Check if first row is header
-        try:
-            [float(x.strip()) for x in first_row]
-            data.append([float(x.strip()) for x in first_row])
-        except:
-            pass  # skip header
+def one_hot(y, C):
+    Y = np.zeros((y.size, C))
+    Y[np.arange(y.size), y] = 1
+    return Y
 
-        for row in reader:
-            if row:
-                nums = [float(x.strip()) for x in row]
-                data.append(nums)
+# Funciones de activación
 
-    return data
+def sigmoid(z):
+    return 1.0 / (1.0 + np.exp(-z))
 
-# Data utilities
-def splitXY(data):
-    X = [row[:-1] for row in data]
-    Y = [row[-1] for row in data]
-    return X, Y
+def sigmoid_deriv(a):
+    return a * (1 - a)
 
-def getUniqueClasses(Y):
-    unique = []
-    for val in Y:
-        if val not in unique:
-            unique.append(val)
-    unique.sort()
-    mapping = {val: i for i, val in enumerate(unique)}
-    return unique, mapping
+def softmax(z):
+    z = z - np.max(z, axis=1, keepdims=True)
+    expz = np.exp(z)
+    return expz / np.sum(expz, axis=1, keepdims=True)
 
-def oneHotEncode(Y, mapping):
-    one_hot = []
-    for val in Y:
-        vec = [0.0] * len(mapping)
-        vec[mapping[val]] = 1.0
-        one_hot.append(vec)
-    return one_hot
+def relu(z):
+    return np.maximum(0, z)
 
-# MLP Class
+def relu_deriv(a):
+    return (a > 0).astype(float)
+
+# Clase MLP
+
 class MLP:
-
-    def __init__(self, nInputs, nOutputs, nHiddenLayers, nHiddenNeurons):
-        # Attributes
-        self.nInputs = nInputs
-        self.nOutputs = nOutputs
-        self.nHiddenLayers = nHiddenLayers
-        self.nHiddenNeurons = nHiddenNeurons
-
-        # Structure of the network example: [2,3,3,1]
-        mlpSize = [nInputs] + [nHiddenNeurons] * nHiddenLayers + [nOutputs]
-
-        # Initialize weights and biases
+    def __init__(self, n_in, n_out, hidden_layers):
+        self.n_in = n_in
+        self.n_out = n_out
+        self.hidden_layers = list(hidden_layers)
+        # pesos y biases: lista de arrays
+        layer_sizes = [n_in] + self.hidden_layers + [n_out]
         self.weights = []
         self.biases = []
+        for i in range(len(layer_sizes)-1):
+            # inicialización He (para ReLU)
+            W = np.random.randn(layer_sizes[i], layer_sizes[i+1]) * np.sqrt(2.0 / max(1, layer_sizes[i]))
+            b = np.zeros((1, layer_sizes[i+1]))
+            self.weights.append(W)
+            self.biases.append(b)
 
-        for i in range(len(mlpSize) - 1):
-            layerWeights = []
-            for j in range(mlpSize[i+1]):
-                neuronWeights = []
-                for k in range(mlpSize[i]):
-                    neuronWeights.append(random.uniform(-1.0, 1.0))
-                layerWeights.append(neuronWeights)
-            self.weights.append(layerWeights)
+    def forward(self, X):
+        a = X.copy()
+        activations = [a]
+        zs = []
+   
+        for W, b in zip(self.weights[:-1], self.biases[:-1]):
+            z = a.dot(W) + b
+            a = relu(z)
+            zs.append(z)
+            activations.append(a)
+        # capa de salida: softmax
+        W, b = self.weights[-1], self.biases[-1]
+        z = a.dot(W) + b
+        a = softmax(z)
+        zs.append(z)
+        activations.append(a)
+        return activations, zs
 
-            layerBiases = []
-            for j in range(mlpSize[i+1]):
-                layerBiases.append(random.uniform(-1.0, 1.0))
-            self.biases.append(layerBiases)
+    def predict_proba(self, X):
+    
+        X = (X - X.mean(axis=0)) / (X.std(axis=0) + 1e-8)
+        activations, _ = self.forward(X)
+        return activations[-1]
 
-    # Activation function
-    def sigmoid(self, x):
-        if x < -500:
-            return 0.0
-        return 1.0 / (1.0 + math.exp(-x))
+    def predict(self, X):
+        probs = self.predict_proba(X)
+        return np.argmax(probs, axis=1)
 
-    def sigmoidDerivative(self, y):
-        return y * (1.0 - y)
+    def compute_loss(self, X, Y_onehot):
+        probs = self.predict_proba(X)
+        # cross-entropy
+        eps = 1e-12
+        loss = -np.mean(np.sum(Y_onehot * np.log(probs + eps), axis=1))
+        return loss
 
-    # Forward propagation
-    def forward(self, inputs):
-        activations = [inputs[:]]
+    def train(self, X, y, epochs=100, lr=0.01, verbose=True):
 
-        for l in range(len(self.weights)):
-            newLayer = []
-            for j in range(len(self.weights[l])):  # Each neuron in next layer
-                s = 0.0
-                for k in range(len(self.weights[l][j])):  # Each input connection
-                    s += self.weights[l][j][k] * activations[-1][k]
-                s += self.biases[l][j]
-                newLayer.append(self.sigmoid(s))
-            activations.append(newLayer)
+        X = (X - X.mean(axis=0)) / (X.std(axis=0) + 1e-8)
 
-        return activations
+        n_samples = X.shape[0]
+        C = self.n_out
+        Y = one_hot(y, C)
+        losses = []
+        for ep in range(1, epochs+1):
+            # forward
+            activations, zs = self.forward(X)
+            probs = activations[-1]
+            loss = -np.mean(np.sum(Y * np.log(probs + 1e-12), axis=1))
+            losses.append(loss)
 
-    # Backward propagation
-    def backward(self, activations, expected, learningRate=0.1):
-        deltas = []
+            # backward (full-batch)
+            grads_W = [np.zeros_like(W) for W in self.weights]
+            grads_b = [np.zeros_like(b) for b in self.biases]
 
-        output = activations[-1]
-        error = []
+            # output layer gradient
+            delta = (probs - Y) / n_samples  # shape (N, C)
+            a_prev = activations[-2]
+            grads_W[-1] = a_prev.T.dot(delta)
+            grads_b[-1] = np.sum(delta, axis=0, keepdims=True)
 
-        # Compute output error
-        if isinstance(expected, list):
-            for i in range(len(expected)):
-                error.append(expected[i] - output[i])
-        else:
-            error.append(expected - output[0])
+            # propagate backwards through hidden layers
+            delta_prev = delta
+            for l in range(len(self.hidden_layers)-1, -1, -1):
+                W_next = self.weights[l+1]
+                z = zs[l]
+                a = activations[l+1]
+                delta = delta_prev.dot(W_next.T) * relu_deriv(a)
+                a_prev = activations[l]
+                grads_W[l] = a_prev.T.dot(delta)
+                grads_b[l] = np.sum(delta, axis=0, keepdims=True)
+                delta_prev = delta
 
-        deltaOut = []
-        for i in range(len(error)):
-            deltaOut.append(error[i] * self.sigmoidDerivative(output[i]))
-        deltas.append(deltaOut)
+            # Gradient descent update
+            for i in range(len(self.weights)):
+                self.weights[i] -= lr * grads_W[i]
+                self.biases[i]  -= lr * grads_b[i]
 
-        # Backpropagate through hidden layers
-        for l in range(len(self.weights) - 2, -1, -1):
-            layer = activations[l+1]
-            nextWeights = self.weights[l+1]
-            nextDeltas = deltas[-1]
-            errorHidden = []
+            if verbose and (ep % max(1, epochs//10) == 0 or ep == 1 or ep == epochs):
+                print(f"Época {ep}/{epochs} - Loss: {loss:.6f}")
+        return losses
 
-            for i in range(len(layer)):
-                e = 0.0
-                for j in range(len(nextWeights)):
-                    e += nextWeights[j][i] * nextDeltas[j]
-                errorHidden.append(e)
-
-            deltaHidden = []
-            for i in range(len(layer)):
-                deltaHidden.append(errorHidden[i] * self.sigmoidDerivative(layer[i]))
-            deltas.append(deltaHidden)
-
-        deltas.reverse()
-
-        # Update weights and biases
-        for l in range(len(self.weights)):
-            for i in range(len(self.weights[l])):
-                for j in range(len(self.weights[l][i])):
-                    self.weights[l][i][j] += learningRate * deltas[l][i] * activations[l][j]
-                self.biases[l][i] += learningRate * deltas[l][i]
-
-    # Train
-    def train(self, X, Y, epochs, learningRate=0.1):
-        msePerEpoch = []
-        for e in range(epochs):
-            totalError = 0.0
-            for x, y in zip(X, Y):
-                acts = self.forward(x)
-                self.backward(acts, y, learningRate)
-                output = acts[-1]
-
-                if isinstance(y, list):
-                    for i in range(len(y)):
-                        totalError += (y[i] - output[i]) ** 2
-                else:
-                    totalError += (y - output[0]) ** 2
-
-            mse = totalError / len(X)
-            msePerEpoch.append(mse)
-            print(f"Época {e+1}/{epochs} - Error MSE: {mse:.4f}")
-
-        return msePerEpoch
-
-    # Prediction
-    def predict(self, x):
-        outputs = self.forward(x)[-1]
-        if self.nOutputs == 1:
-            return int(round(outputs[0]))
-        else:
-            return outputs.index(max(outputs))
-
-    # Save and Load
-    def save(self, filename):
-        with open(filename, 'wb') as f:
-            pickle.dump(self, f)
+    def save(self, path):
+        payload = {
+            'n_in': self.n_in,
+            'n_out': self.n_out,
+            'hidden_layers': self.hidden_layers,
+            'weights': self.weights,
+            'biases': self.biases
+        }
+        with open(path, 'wb') as f:
+            pickle.dump(payload, f)
+        print(f"Red guardada en: {path}")
 
     @staticmethod
-    def load(filename):
-        with open(filename, 'rb') as f:
-            return pickle.load(f)
+    def load(path):
+        with open(path, 'rb') as f:
+            payload = pickle.load(f)
+        mlp = MLP(payload['n_in'], payload['n_out'], payload['hidden_layers'])
+        mlp.weights = payload['weights']
+        mlp.biases = payload['biases']
+        print(f"Red cargada desde: {path}")
+        return mlp
 
-# Plotting
-def plotData(X, Y, title):
-    dim = len(X[0])
-    colors = [int(y) for y in Y]
+# Graficos
 
-    if dim >= 3:
-        fig = plt.figure()
+def plot_data_scatter(X, y, classes, title="Datos"): 
+    fig = plt.figure()
+    if X.shape[1] >= 3:
+        from mpl_toolkits.mplot3d import Axes3D
         ax = fig.add_subplot(111, projection='3d')
-        xs = [row[0] for row in X]
-        ys = [row[1] for row in X]
-        zs = [row[2] for row in X]
-        sc = ax.scatter(xs, ys, zs, c=colors, cmap='tab10')
-        ax.set_xlabel("x1")
-        ax.set_ylabel("x2")
-        ax.set_zlabel("x3")
-        plt.title(title)
-        plt.colorbar(sc, label="Clase")
-    elif dim == 2:
-        xs = [row[0] for row in X]
-        ys = [row[1] for row in X]
-        plt.scatter(xs, ys, c=colors, cmap='tab10')
-        plt.title(title)
-        plt.xlabel("x1")
-        plt.ylabel("x2")
-        plt.colorbar(label="Clase")
+        ax.scatter(X[:,0], X[:,1], X[:,2], c=y, marker='o')
+        ax.set_xlabel('x1'); ax.set_ylabel('x2'); ax.set_zlabel('x3')
     else:
-        plt.scatter(range(len(X)), [row[0] for row in X], c=colors, cmap='tab10')
-        plt.title(title)
-        plt.xlabel("Índice")
-        plt.ylabel("x1")
-        plt.colorbar(label="Clase")
+        ax = fig.add_subplot(111)
+        ax.scatter(X[:,0], X[:,1], c=y, marker='o')
+        ax.set_xlabel('x1'); ax.set_ylabel('x2')
+    ax.set_title(title)
+    plt.tight_layout()
+    return fig
 
-def plotCorrect(X, Ytrue, Ypred):
-    matches = ['green' if t == p else 'red' for t, p in zip(Ytrue, Ypred)]
 
-    if len(X[0]) >= 3:
-        fig = plt.figure()
+def plot_pred_correctness(X, y_true, y_pred, title="Predicciones (correcto/incorrecto)"):
+    fig = plt.figure()
+    if X.shape[1] >= 3:
+        from mpl_toolkits.mplot3d import Axes3D
         ax = fig.add_subplot(111, projection='3d')
-        xs = [row[0] for row in X]
-        ys = [row[1] for row in X]
-        zs = [row[2] for row in X]
-        ax.scatter(xs, ys, zs, c=matches)
-        ax.set_xlabel("x1")
-        ax.set_ylabel("x2")
-        ax.set_zlabel("x3")
-        plt.title("Resultados correctos (verde) / incorrectos (rojo)")
+        correct = (y_true == y_pred)
+        ax.scatter(X[correct,0], X[correct,1], X[correct,2], marker='o', label='correcto')
+        ax.scatter(X[~correct,0], X[~correct,1], X[~correct,2], marker='x', label='incorrecto')
+        ax.set_xlabel('x1'); ax.set_ylabel('x2'); ax.set_zlabel('x3')
+    else:
+        ax = fig.add_subplot(111)
+        correct = (y_true == y_pred)
+        ax.scatter(X[correct,0], X[correct,1], marker='o', label='correcto')
+        ax.scatter(X[~correct,0], X[~correct,1], marker='x', label='incorrecto')
+        ax.set_xlabel('x1'); ax.set_ylabel('x2')
+    ax.set_title(title)
+    ax.legend()
+    plt.tight_layout()
+    return fig
 
-    elif len(X[0]) == 2:
-        xs = [row[0] for row in X]
-        ys = [row[1] for row in X]
-        plt.scatter(xs, ys, c=matches)
-        plt.title("Resultados correctos (verde) / incorrectos (rojo)")
-        plt.xlabel("x1")
-        plt.ylabel("x2")
 
-    else:  # caso 1D
-        xs = [row[0] for row in X]
-        ys = [0] * len(X)  # todos en la misma línea
-        plt.scatter(xs, ys, c=matches)
-        plt.title("Resultados correctos (verde) / incorrectos (rojo)")
-        plt.xlabel("x1")
-        plt.ylabel("y (fijo)")
+def plot_loss_curve(losses, title='Error por época'):
+    fig = plt.figure()
+    ax = fig.add_subplot(111)
+    ax.plot(range(1, len(losses)+1), losses)
+    ax.set_xlabel('Época')
+    ax.set_ylabel('Loss (cross-entropy)')
+    ax.set_title(title)
+    plt.tight_layout()
+    return fig
 
-def plotError(errors):
-    plt.figure()  
-    plt.plot(range(1, len(errors) + 1), errors, marker='o')
-    plt.xlabel("Época")
-    plt.ylabel("Error promedio")
-    plt.title("Evolución del error durante el entrenamiento")
-    plt.grid(True)
-    plt.show()
-    
-def plotConfusionMatrix(matrix):
-    plt.matshow(matrix, cmap='Blues')
-    plt.title("Matriz de confusión")
-    plt.colorbar()
 
-# Main Program
-def main():
-    print("Bienvenido al Perceptrón Multicapa (Tarea 2)")
+def plot_confusion_matrix(y_true, y_pred, classes, title='Matriz de confusión'):
+    C = len(classes)
+    cm = np.zeros((C, C), dtype=int)
+    for t, p in zip(y_true, y_pred):
+        cm[t, p] += 1
+    fig = plt.figure()
+    ax = fig.add_subplot(111)
+    cax = ax.matshow(cm)
+    fig.colorbar(cax)
+    ax.set_xlabel('Predicción')
+    ax.set_ylabel('Verdadero')
+    ax.set_title(title)
+    ax.set_xticks(range(C))
+    ax.set_yticks(range(C))
+    plt.tight_layout()
+    return fig
 
+# Menu
+
+def prompt_int(prompt, default=None):
+    s = input(f"{prompt}" + (f" [{default}]" if default is not None else "") + ": ")
+    if s.strip() == "" and default is not None:
+        return default
+    return int(s)
+
+
+def main_menu():
+    mlp = None
+    classes = None
     while True:
-        print("\n1. Crear nuevo perceptrón")
-        print("2. Cargar perceptrón desde archivo")
-        print("3. Salir")
-        choice = input("Seleccione una opción: ").strip()
-
-        if choice == "3":
-            print("Saliendo del programa...")
+        print('\nMenú principal')
+        print('1) Crear nuevo perceptrón multicapa')
+        print('2) Cargar perceptrón desde archivo')
+        print('3) Salir')
+        choice = input('Elija opción: ').strip()
+        if choice == '1':
+            n_in = prompt_int('Número de neuronas de entrada')
+            n_out = prompt_int('Número de neuronas de salida')
+            n_hidden = prompt_int('Número de capas ocultas (0 = ninguna)', default=1)
+            hidden_sizes = []
+            for i in range(n_hidden):
+                h = prompt_int(f'Número de neuronas en la capa oculta {i+1}')
+                hidden_sizes.append(h)
+            mlp = MLP(n_in, n_out, hidden_sizes)
+            print('Perceptrón creado.')
+            sub_menu(mlp)
+        elif choice == '2':
+            path = input('Ruta del archivo (.pkl): ').strip()
+            if not os.path.exists(path):
+                print('Archivo no existe.')
+                continue
+            try:
+                mlp = MLP.load(path)
+                sub_menu(mlp)
+            except Exception as e:
+                print('Error al cargar:', e)
+        elif choice == '3':
+            print('Saliendo...')
             break
-
-        if choice == "1":
-            nInputs = int(input("Número de neuronas de entrada: "))
-            nOutputs = int(input("Número de neuronas de salida: "))
-            nHiddenLayers = int(input("Número de capas ocultas: "))
-            nHiddenNeurons = int(input("Número de neuronas por capa: "))
-
-            mlp = MLP(nInputs, nOutputs, nHiddenLayers, nHiddenNeurons)
-            print("Perceptrón creado con éxito.")
-
-        elif choice == "2":
-            filename = input("Nombre del archivo (.pkl): ").strip()
-            mlp = MLP.load(filename)
-            print("Perceptrón cargado correctamente.")
-
         else:
-            print("Opción inválida.")
-            continue
+            print('Opción inválida.')
 
-        while True:
-            print("\n1. Entrenar la red")
-            print("2. Probar la red")
-            print("3. Guardar la red")
-            print("4. Volver al menú principal")
-            subChoice = input("Seleccione una opción: ").strip()
 
-            if subChoice == "4":
-                break
+def sub_menu(mlp):
+    classes = None
+    while True:
+        print('\nMenú red')
+        print('1) Entrenar con archivo')
+        print('2) Probar con archivo (forward)')
+        print('3) Guardar red')
+        print('4) Volver al menú principal')
+        choice = input('Elija opción: ').strip()
+        if choice == '1':
+            path = input('Archivo de entrenamiento (CSV): ').strip()
+            if not os.path.exists(path):
+                print('Archivo no existe.')
+                continue
+            X, y, classes = load_dataset(path)
+            # verificar tamaños
+            if X.shape[1] != mlp.n_in:
+                print(f"Error: número de entradas del archivo ({X.shape[1]}) != neuronas de entrada de la red ({mlp.n_in}).")
+                continue
+            # si salida no coincide: revisar n_out
+            C = len(classes)
+            if C != mlp.n_out:
+                print(f"Error: número de clases en archivo ({C}) != neuronas de salida ({mlp.n_out}).")
+                continue
+            epochs = prompt_int('Número de épocas', default=100)
+            lr = float(input('Tasa de aprendizaje (ej. 0.001) [0.001]: ') or 0.001)
+            losses = mlp.train(X, y, epochs=epochs, lr=lr)
+            # plotting
+            fig1 = plot_data_scatter(X, y, classes, title='Datos de entrenamiento')
+            y_pred = mlp.predict(X)
+            fig2 = plot_pred_correctness(X, y, y_pred)
+            fig3 = plot_loss_curve(losses)
+            plt.show()
+        elif choice == '2':
+            path = input('Archivo de prueba (CSV): ').strip()
+            if not os.path.exists(path):
+                print('Archivo no existe.')
+                continue
+            X, y, classes = load_dataset(path)
+            if X.shape[1] != mlp.n_in:
+                print(f"Error: número de entradas del archivo ({X.shape[1]}) != neuronas de entrada de la red ({mlp.n_in}).")
+                continue
+            C = len(classes)
+            if C != mlp.n_out:
+                print(f"Error: número de clases en archivo ({C}) != neuronas de salida ({mlp.n_out}).")
+                continue
+            # forward
+            y_pred = mlp.predict(X)
+            # plots
+            fig1 = plot_data_scatter(X, y, classes, title='Datos de prueba')
+            fig2 = plot_pred_correctness(X, y, y_pred)
+            fig3 = plot_confusion_matrix(y, y_pred, classes)
+            plt.show()
+        elif choice == '3':
+            path = input('Guardar en (ruta .pkl): ').strip()
+            try:
+                mlp.save(path)
+            except Exception as e:
+                print('Error al guardar:', e)
+        elif choice == '4':
+            break
+        else:
+            print('Opción inválida.')
 
-            elif subChoice == "1":
-                trainFile = input("Archivo de entrenamiento (CSV): ").strip()
-                data = readCsv(trainFile)
-                if not data:
-                    print("Archivo vacío o inválido.")
-                    continue
-
-                X, Y = splitXY(data)
-                if len(X[0]) != mlp.nInputs:
-                    print("Error: número de entradas del archivo no coincide con la red.")
-                    continue
-
-                unique, mapping = getUniqueClasses(Y)
-                if mlp.nOutputs == 1:
-                    Yready = [int(v) for v in Y]
-                else:
-                    Yready = oneHotEncode(Y, mapping)
-
-                epochs = int(input("Número de épocas: "))
-                lr = float(input("Tasa de aprendizaje (ej: 0.1): ") or 0.1)
-
-                errors = mlp.train(X, Yready, epochs, lr)
-
-                predictions = [mlp.predict(x) for x in X]
-                Ytrue = [int(v) for v in Y]
-
-                plotData(X, Ytrue, "Datos de entrenamiento (clases reales)")
-                plotCorrect(X, Ytrue, predictions)
-                plotError(errors)
-                plt.show()
-
-            elif subChoice == "2":
-                testFile = input("Archivo de prueba (CSV): ").strip()
-                data = readCsv(testFile)
-                if not data:
-                    print("Archivo vacío o inválido.")
-                    continue
-
-                X, Y = splitXY(data)
-                if len(X[0]) != mlp.nInputs:
-                    print("Error: número de entradas del archivo no coincide con la red.")
-                    continue
-
-                Ytrue = [int(v) for v in Y]
-                predictions = [mlp.predict(x) for x in X]
-
-                # Confusion matrix
-                nClasses = max(max(Ytrue), max(predictions)) + 1
-                matrix = [[0 for _ in range(nClasses)] for __ in range(nClasses)]
-                for t, p in zip(Ytrue, predictions):
-                    matrix[t][p] += 1
-
-                plotData(X, Ytrue, "Datos de prueba (clases reales)")
-                plotCorrect(X, Ytrue, predictions)
-                plotConfusionMatrix(matrix)
-                plt.show()
-
-            elif subChoice == "3":
-                filename = input("Nombre del archivo para guardar: ").strip()
-                mlp.save(filename)
-                print("Red guardada correctamente en", filename)
-
-            else:
-                print("Opción inválida.")
-
-main()
+main_menu()
